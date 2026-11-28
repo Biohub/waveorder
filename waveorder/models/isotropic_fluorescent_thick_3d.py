@@ -96,7 +96,8 @@ def calculate_transfer_function(
         YXPixelSize(y=yx_pixel_size.y / y_factor, x=yx_pixel_size.x / x_factor),
         z_pixel_size / z_factor,
         wavelength_emission,
-        z_padding,
+        # z_padding counts output slices; on the upsampled grid each one is z_factor slices
+        z_padding * z_factor,
         index_of_refraction_media,
         numerical_aperture_detection,
         confocal_pinhole_diameter,

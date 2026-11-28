@@ -202,7 +202,8 @@ def calculate_transfer_function(
         up_yx,
         up_z,
         wavelength_illumination,
-        z_padding,
+        # z_padding counts output slices; on the upsampled grid each one is z_factor slices
+        z_padding * z_factor,
         index_of_refraction_media,
         na_det[0],
         invert_phase_contrast,

@@ -214,3 +214,32 @@ def test_reconstruct_apodization_rolloff_smoke():
     nyquist_row_apod = np.abs(np.fft.fftn(phase_apod.numpy())[:, 16, :])
     nyquist_row_hard = np.abs(np.fft.fftn(phase_hard.numpy())[:, 16, :])
     assert nyquist_row_apod.max() < 1e-3 * nyquist_row_hard.max()
+
+
+def test_z_padding_keeps_axial_response_when_z_is_upsampled():
+    """z padding must not change the axial phase response when z is upsampled.
+
+    z_pixel_size=0.5 is coarser than the axial Nyquist spacing (~0.33 um), so
+    the transfer function is computed on a 2x finer z grid and z padding has
+    to be 2x as many slices there.
+    """
+    kwargs = dict(
+        zyx_shape=(32, 64, 64),
+        yx_pixel_size=0.1,
+        z_pixel_size=0.5,
+        wavelength_illumination=0.532,
+        index_of_refraction_media=1.3,
+        numerical_aperture_illumination=0.9,
+        numerical_aperture_detection=1.2,
+    )
+
+    def central_axial_profile(real_tf, half_width=6):
+        kernel = torch.fft.fftshift(torch.real(torch.fft.ifftn(real_tf, dim=(-3, -2, -1))))
+        zc, yc, xc = (s // 2 for s in kernel.shape)
+        profile = kernel[zc - half_width : zc + half_width + 1, yc, xc]
+        return profile / profile.abs().max()
+
+    reference = central_axial_profile(phase_thick_3d.calculate_transfer_function(z_padding=0, **kwargs)[0])
+    padded = central_axial_profile(phase_thick_3d.calculate_transfer_function(z_padding=16, **kwargs)[0])
+    # The small residual comes from the axial Hann window, which spans the padded grid
+    assert torch.linalg.norm(padded - reference) / torch.linalg.norm(reference) < 0.05
