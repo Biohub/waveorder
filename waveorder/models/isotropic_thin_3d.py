@@ -217,6 +217,7 @@ def calculate_singular_system(
     absorption_2d_to_3d_transfer_function: Tensor,
     phase_2d_to_3d_transfer_function: Tensor,
     use_svd: bool = True,
+    per_channel: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Calculates the singular system of the absorption and phase transfer
     functions.
@@ -233,6 +234,10 @@ def calculate_singular_system(
         equivalent closed-form decomposition of the 2x2 Gram matrix with
         epsilon-smoothed branch points, which supports gradient
         backpropagation on all devices
+    per_channel : bool
+        If True, ignore absorption-phase coupling and decompose each
+        channel independently (norm-based, U = identity). Takes
+        precedence over ``use_svd``. Default False.
 
     Returns
     -------
@@ -256,7 +261,19 @@ def calculate_singular_system(
     )
     B, s, Z, Vy, Vx = sfYX.shape
 
-    if use_svd:
+    if per_channel:
+        # Norm-based decomposition: treats absorption and phase channels
+        # as independent (U = identity), so each channel gets its own
+        # Tikhonov least-squares solution. Supports gradient
+        # backpropagation on all devices.
+        # Per-channel norms: S[b, k] = norm(H[b, k, :])
+        S = torch.sqrt(torch.clamp(torch.sum(torch.abs(sfYX) ** 2, dim=2), min=1e-12))  # (B, s=2, Vy, Vx)
+        # Normalized rows: Vh[b, k, z] = H[b, k, z] / S[b, k]
+        Vh = sfYX / (S[:, :, None] + 1e-12)  # (B, s=2, Z, Vy, Vx)
+        U = torch.zeros(B, s, s, Vy, Vx, dtype=sfYX.dtype, device=sfYX.device)
+        for i in range(s):
+            U[:, i, i] = 1.0
+    elif use_svd:
         # Full SVD over the (s=2, Z) matrix at each spatial frequency.
         # Note: torch.linalg.svd backward produces non-finite gradients
         # where singular values are degenerate (e.g. both zero beyond the
@@ -481,7 +498,7 @@ def apply_inverse_transfer_function(
 
         if not batched_ss:
             # Shared singular system: compute inverse filter once
-            sfyx_inverse_filter = torch.einsum("sj...,j...,jf...->fs...", U, S_reg, Vh)
+            sfyx_inverse_filter = torch.einsum("sj...,j...,jf...->fs...", torch.conj(U), S_reg, torch.conj(Vh))
             results = []
             for b in range(zyx.shape[0]):
                 results.append(apply_filter_bank(sfyx_inverse_filter, zyx[b]))
@@ -490,7 +507,7 @@ def apply_inverse_transfer_function(
             # Per-tile singular system: compute inverse filter per tile
             results = []
             for b in range(zyx.shape[0]):
-                filt_b = torch.einsum("sj...,j...,jf...->fs...", U[b], S_reg[b], Vh[b])
+                filt_b = torch.einsum("sj...,j...,jf...->fs...", torch.conj(U[b]), S_reg[b], torch.conj(Vh[b]))
                 results.append(apply_filter_bank(filt_b, zyx[b]))
             output = torch.stack(results, dim=0)  # (B, 2, Y, X)
 
@@ -530,6 +547,7 @@ def reconstruct(
     tilt_angle_azimuth: Union[float, Tensor] = 0.0,
     pupil_steepness: float = 10000.0,
     apodization_rolloff: float = 0.0,
+    decomposition: Literal["auto", "svd", "per_channel"] = "auto",
 ) -> Tuple[Tensor, Tensor]:
     """Reconstruct 2D absorption and phase from a brightfield defocus stack.
 
@@ -578,6 +596,27 @@ def reconstruct(
         between 0 and 1; if you see checkerboarding artifacts, start
         with 0.25. See
         ``apply_inverse_transfer_function``.
+    decomposition : {"auto", "svd", "per_channel"}, optional
+        Singular system used to invert the joint absorption-phase
+        transfer function, by default "auto".
+
+        - "svd": exact joint SVD. Couples absorption and phase; most
+          accurate when the transfer function matches the data, but
+          sensitive to model mismatch under strong illumination tilt.
+          Its backward pass is non-finite at degenerate singular values
+          and can fail for complex tensors on some GPU types.
+        - "per_channel": invert each channel independently (each
+          channel's Tikhonov least-squares solution, ignoring
+          absorption-phase coupling). Robust to model mismatch under
+          strong tilt and differentiable on all devices.
+        - "auto": "svd" when the tilt/NA parameters do not require
+          gradients, and an equivalent closed-form Gram decomposition
+          (same reconstruction, finite gradients on all devices) when
+          they do.
+
+        A gradient-based parameter fit and the final reconstruction
+        should use the SAME decomposition: either "auto" for both or
+        "per_channel" for both.
 
     Returns
     -------
@@ -597,12 +636,19 @@ def reconstruct(
         tilt_angle_azimuth=tilt_angle_azimuth,
         pupil_steepness=pupil_steepness,
     )
-    # Both decompositions produce the same reconstruction, but
-    # torch.linalg.svd backward is non-finite at degenerate singular values
-    # (ubiquitous beyond the band limit) and unsupported for complex inputs
-    # on some GPUs, so gradient mode uses the closed-form Gram decomposition.
-    needs_grad = absorption_tf.requires_grad or phase_tf.requires_grad
-    singular_system = calculate_singular_system(absorption_tf, phase_tf, use_svd=not needs_grad)
+    if decomposition == "auto":
+        # The SVD and the closed-form Gram decomposition produce the same
+        # reconstruction, but torch.linalg.svd backward is non-finite at
+        # degenerate singular values (ubiquitous beyond the band limit) and
+        # unsupported for complex inputs on some GPUs, so gradient mode
+        # uses the Gram decomposition.
+        needs_grad = absorption_tf.requires_grad or phase_tf.requires_grad
+        use_svd, per_channel = not needs_grad, False
+    elif decomposition in ("svd", "per_channel"):
+        use_svd, per_channel = decomposition == "svd", decomposition == "per_channel"
+    else:
+        raise ValueError(f"Unknown decomposition {decomposition!r}; choose 'auto', 'svd', or 'per_channel'")
+    singular_system = calculate_singular_system(absorption_tf, phase_tf, use_svd=use_svd, per_channel=per_channel)
     return apply_inverse_transfer_function(
         zyx_data,
         singular_system,
