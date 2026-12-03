@@ -163,8 +163,8 @@ def make_partition_of_unity_weights(
     width_y_um = spacing_y_um / max(overlap_fraction, 1e-3)
     width_x_um = spacing_x_um / max(overlap_fraction, 1e-3)
 
-    y_um = (torch.arange(Ny) - Ny // 2 + 0.5) * yx_pixel_size
-    x_um = (torch.arange(Nx) - Nx // 2 + 0.5) * yx_pixel_size
+    y_um = (torch.arange(Ny) - Ny / 2 + 0.5) * yx_pixel_size
+    x_um = (torch.arange(Nx) - Nx / 2 + 0.5) * yx_pixel_size
 
     weights = []
     tile_indices = []
@@ -173,8 +173,10 @@ def make_partition_of_unity_weights(
         for ix in range(nx_tiles):
             yc = y_centers_um[iy]
             xc = x_centers_um[ix]
-            wy = torch.cos(math.pi * (y_um - yc) / width_y_um).clamp(min=0) ** 2
-            wx = torch.cos(math.pi * (x_um - xc) / width_x_um).clamp(min=0) ** 2
+            dy = (y_um - yc) / width_y_um
+            dx = (x_um - xc) / width_x_um
+            wy = torch.where(dy.abs() < 0.5, torch.cos(math.pi * dy) ** 2, 0.0)
+            wx = torch.where(dx.abs() < 0.5, torch.cos(math.pi * dx) ** 2, 0.0)
             weights.append(wy[:, None] * wx[None, :])
             tile_indices.append((iy, ix))
             tile_centers_um.append((float(yc), float(xc)))
