@@ -219,3 +219,62 @@ def test_reconstruct_apodization_rolloff_smoke():
     nyquist_row_apod = np.abs(np.fft.fftn(density_apod.numpy())[:, 16, :])
     nyquist_row_hard = np.abs(np.fft.fftn(density_hard.numpy())[:, 16, :])
     assert nyquist_row_apod.max() < 1e-3 * nyquist_row_hard.max()
+
+
+def _central_axial_profile(transfer_function, half_width=6):
+    kernel = torch.fft.fftshift(torch.real(torch.fft.ifftn(transfer_function, dim=(-3, -2, -1))))
+    zc, yc, xc = (s // 2 for s in kernel.shape)
+    profile = kernel[zc - half_width : zc + half_width + 1, yc, xc]
+    return profile / profile.abs().max()
+
+
+def test_z_padding_keeps_psf_when_z_is_upsampled():
+    """z padding must not change the PSF, also when z is upsampled to Nyquist.
+
+    With z_pixel_size=1.0 the axial Nyquist spacing is ~0.97 um, so the OTF is
+    computed on a 2x finer z grid. The padding has to be 2x as many slices
+    there, otherwise the cropped OTF is sampled on the wrong axial frequencies
+    and the PSF it describes gets wider the more padding is used.
+    """
+    kwargs = dict(
+        zyx_shape=(48, 64, 64),
+        yx_pixel_size=0.15,
+        z_pixel_size=1.0,
+        wavelength_emission=0.532,
+        index_of_refraction_media=1.3,
+        numerical_aperture_detection=0.8,
+    )
+    reference = _central_axial_profile(isotropic_fluorescent_thick_3d.calculate_transfer_function(z_padding=0, **kwargs))
+    padded = _central_axial_profile(isotropic_fluorescent_thick_3d.calculate_transfer_function(z_padding=16, **kwargs))
+    assert torch.linalg.norm(padded - reference) / torch.linalg.norm(reference) < 1e-2
+
+
+def test_apply_transfer_function_with_z_padding():
+    """Simulating with a padded OTF gives the same image as without padding.
+
+    The OTF is in unshifted FFT order, so slicing it along z drops the DC term
+    and the lowest axial frequencies. Zero-padding the object instead gives the
+    same image as the unpadded simulation away from the z edges.
+    """
+    kwargs = dict(
+        yx_pixel_size=0.15,
+        z_pixel_size=0.25,
+        wavelength_emission=0.532,
+        index_of_refraction_media=1.3,
+        numerical_aperture_detection=0.8,
+    )
+    zyx_shape = (48, 64, 64)
+    zyx_object = torch.zeros(zyx_shape)
+    zyx_object[20:28, 24:40, 24:40] = 1.0
+    otf = isotropic_fluorescent_thick_3d.calculate_transfer_function(zyx_shape, z_padding=0, **kwargs)
+    unpadded = isotropic_fluorescent_thick_3d.apply_transfer_function(zyx_object, otf, 0, background=0)
+
+    z_padding = 4
+    otf_padded = isotropic_fluorescent_thick_3d.calculate_transfer_function(zyx_shape, z_padding=z_padding, **kwargs)
+    padded = isotropic_fluorescent_thick_3d.apply_transfer_function(zyx_object, otf_padded, z_padding, background=0)
+
+    assert padded.shape == zyx_shape
+    # Same image up to an overall brightness factor (the padded grid is longer)
+    central = slice(16, 32)
+    correlation = torch.corrcoef(torch.stack([padded[central].flatten(), unpadded[central].flatten()]))[0, 1]
+    assert correlation > 0.999

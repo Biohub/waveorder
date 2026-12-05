@@ -96,7 +96,8 @@ def calculate_transfer_function(
         YXPixelSize(y=yx_pixel_size.y / y_factor, x=yx_pixel_size.x / x_factor),
         z_pixel_size / z_factor,
         wavelength_emission,
-        z_padding,
+        # z_padding counts output slices; on the upsampled grid each one is z_factor slices
+        z_padding * z_factor,
         index_of_refraction_media,
         numerical_aperture_detection,
         confocal_pinhole_diameter,
@@ -251,13 +252,17 @@ def apply_transfer_function(
     """
     if zyx_object.shape[0] + 2 * z_padding != optical_transfer_function.shape[0]:
         raise ValueError("Please check padding: ZYX_obj.shape[0] + 2 * Z_pad != H_re.shape[0]")
+    # The OTF is sampled on the padded grid: zero-pad the object to that grid
+    # and crop the simulated data back, rather than slicing the (unshifted) OTF.
     if z_padding > 0:
-        optical_transfer_function = optical_transfer_function[z_padding:-z_padding]
+        zyx_object = torch.nn.functional.pad(zyx_object, (0, 0, 0, 0, z_padding, z_padding))
 
     # Very simple simulation, consider adding noise and bkg knobs
     zyx_obj_hat = torch.fft.fftn(zyx_object)
     zyx_data = zyx_obj_hat * optical_transfer_function
     data = torch.real(torch.fft.ifftn(zyx_data))
+    if z_padding > 0:
+        data = data[z_padding:-z_padding]
 
     data += background  # Add a direct background
     return data
