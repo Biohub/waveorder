@@ -29,6 +29,7 @@ from waveorder.calibrate.synthesis import fluorescence_otf
 from waveorder.calibrate.tfzarr import TransferFunctionStore
 from waveorder.calibrate.zernike_names import name_to_noll, noll_indices_up_to_order, noll_to_name
 from waveorder.config.schema import (
+    CrossValidation,
     FreeParameter,
     GaussianNoise,
     SearchGradient,
@@ -166,7 +167,7 @@ def _stage_ranges(specs: list[ParameterSpec], centers: torch.Tensor) -> list[tup
     return ranges
 
 
-def run_evidence_calibration(
+def _calibrate_once(
     cfg: V4Config,
     zyx_data: np.ndarray | torch.Tensor,
     gradient_lr: float = 0.01,
@@ -477,4 +478,154 @@ def run_evidence_calibration(
         weight=float(torch.exp(log_weight)),
         best_score=best_score,
         extras={"score": score_name},
+    )
+
+
+def _profiled_data_nll(cfg: V4Config, zyx_data: np.ndarray | torch.Tensor, values_by_name: dict[str, float]) -> float:
+    """Data score (evidence or GCV, no prior penalty) at fixed coefficients, nuisances profiled.
+
+    Used by the cross-validation gate to compare one half's fitted parameters
+    against the nominal parameters on the held-out half: the prior penalty is
+    excluded so the comparison is about what the held-out data supports.
+    """
+    system = cfg.imaging_system
+    calibration = cfg.solver.calibration
+    score_name = calibration.score if calibration is not None else "evidence"
+    specs = build_parameter_specs(cfg)
+    coefficients: dict[int, float] = dict(_fixed_coefficients(cfg, specs))
+    for spec in specs:
+        coefficients[name_to_noll(spec.name)] = float(values_by_name.get(spec.name, spec.nominal))
+
+    detection = system.detection
+    yx = cfg.data.pixel_size.yx
+    data = torch.as_tensor(np.asarray(zyx_data), dtype=torch.float32)
+    data_fft = torch.fft.fftn(data, norm="ortho")
+    otf = fluorescence_otf(
+        zyx_shape=tuple(data.shape),
+        yx_pixel_size=float(yx) if isinstance(yx, (int, float)) else float(yx.y),
+        z_pixel_size=cfg.data.pixel_size.z,
+        wavelength_emission=detection.wavelength,
+        index_of_refraction_media=system.index_of_refraction_media,
+        numerical_aperture_detection=(
+            detection.numerical_aperture.nominal
+            if isinstance(detection.numerical_aperture, FreeParameter)
+            else detection.numerical_aperture
+        ),
+        zernike_coefficients=coefficients,
+    )
+
+    noise = cfg.noise.gaussian if cfg.noise.gaussian is not None else GaussianNoise()
+    data_scale = float(data.std())
+    sigma_candidates = (
+        list(data_scale * np.geomspace(1e-3, 1.0, 13)) if noise.sigma == "estimate" else [float(noise.sigma)]
+    )
+    weight_candidates = (
+        list(np.geomspace(1e-6, 1.0, 13)) if cfg.object.weight == "auto" else [float(cfg.object.weight)]
+    )
+    best = math.inf
+    with torch.no_grad():
+        for sigma_value in sigma_candidates:
+            for weight_value in weight_candidates:
+                if score_name == "evidence":
+                    s = float(
+                        whittle_evidence(
+                            data_fft=data_fft,
+                            otf=otf,
+                            noise_sigma=sigma_value,
+                            regularization_strength=weight_value,
+                            exclude_dc=True,
+                        )
+                    )
+                else:
+                    s = float(gcv_score(data_fft, otf, weight_value))
+                best = min(best, s)
+    return best
+
+
+def run_evidence_calibration(
+    cfg: V4Config,
+    zyx_data: np.ndarray | torch.Tensor,
+    gradient_lr: float = 0.01,
+    prior_store: TransferFunctionStore | None = None,
+    init_store: TransferFunctionStore | None = None,
+) -> EvidenceCalibrationResult:
+    """Estimate free pupil-aberration parameters, cross-validated by default.
+
+    The data is split into two halves along its last axis and the free
+    parameters are fitted independently on each half. The full-data fit is
+    returned only when the half-fits agree (cosine similarity of the
+    coefficient vectors at least ``agreement_min``) and each half's fitted
+    parameters improve the held-out data score of the other half over the
+    nominal parameters; otherwise the nominal parameters are returned with
+    the diagnostics in ``extras["cross_validation"]``. Configure through
+    ``solver.calibration.cross_validation``; halves narrower than
+    ``min_half_pixels`` fall back to the single full-data fit. See
+    :func:`_calibrate_once` for the parameters and the underlying search.
+    """
+    calibration = cfg.solver.calibration
+    cv = calibration.cross_validation if calibration is not None else None
+    if cv is None:
+        cv = CrossValidation()
+    data = np.asarray(zyx_data)
+    half = data.shape[-1] // 2
+    if not cv.enabled or half < cv.min_half_pixels:
+        result = _calibrate_once(cfg, data, gradient_lr, prior_store, init_store)
+        result.extras["cross_validation"] = {
+            "enabled": bool(cv.enabled),
+            "evaluated": False,
+            "reason": "disabled" if not cv.enabled else f"halves of {half} px are narrower than {cv.min_half_pixels}",
+        }
+        return result
+
+    specs = build_parameter_specs(cfg)
+    names = [spec.name for spec in specs]
+    nominal_values = {spec.name: spec.nominal for spec in specs}
+    halves = {"left": data[..., :half], "right": data[..., half:]}
+    fits = {
+        side: _calibrate_once(cfg, block, gradient_lr, prior_store, init_store) for side, block in halves.items()
+    }
+    vectors = {side: fits[side].parameters[0] for side in halves}
+    norms = {side: float(np.linalg.norm(vectors[side])) for side in halves}
+    # The evidence depends on |H|^2 only, so every fit has an exact sign twin
+    # (phi -> -phi); the agreement statistic is the twin-invariant |cosine|.
+    agreement = (
+        float(abs(vectors["left"] @ vectors["right"]) / (norms["left"] * norms["right"]))
+        if min(norms.values()) > 1e-6
+        else None
+    )
+    baseline = {side: _profiled_data_nll(cfg, block, nominal_values) for side, block in halves.items()}
+    cross = {
+        "left": _profiled_data_nll(cfg, halves["left"], dict(zip(names, vectors["right"]))),
+        "right": _profiled_data_nll(cfg, halves["right"], dict(zip(names, vectors["left"]))),
+    }
+    improves = cross["left"] < baseline["left"] and cross["right"] < baseline["right"]
+    accepted = improves and (agreement is None or agreement >= cv.agreement_min)
+    diagnostics = {
+        "enabled": True,
+        "evaluated": True,
+        "accepted": bool(accepted),
+        "agreement": agreement,
+        "agreement_min": cv.agreement_min,
+        "held_out_nll": cross,
+        "nominal_nll": baseline,
+        "half_parameters": {side: dict(zip(names, vectors[side].tolist())) for side in halves},
+    }
+    if accepted:
+        result = _calibrate_once(cfg, data, gradient_lr, prior_store, init_store)
+        result.extras["cross_validation"] = diagnostics
+        return result
+
+    tolerances = [
+        spec.tolerance**2 if spec.tolerance != "free" else np.nan for spec in specs
+    ]
+    return EvidenceCalibrationResult(
+        parameters=np.array([[spec.nominal for spec in specs]]),
+        parameter_names=names,
+        parameters_covariance=np.diag(tolerances)[None, :, :],
+        score_trace=[],
+        score_grid=None,
+        noise_sigma=float(np.asarray(data).std()),
+        weight=float(cfg.object.weight) if isinstance(cfg.object.weight, (int, float)) else 1e-3,
+        best_score=_profiled_data_nll(cfg, data, nominal_values),
+        extras={"score": calibration.score if calibration is not None else "evidence", "cross_validation": diagnostics},
     )

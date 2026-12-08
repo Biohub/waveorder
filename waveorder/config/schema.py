@@ -534,12 +534,32 @@ class CalibrationAdvanced(V4BaseModel):
     log_dir: Optional[str] = None
 
 
+class CrossValidation(V4BaseModel):
+    """Agreement gate for calibration fits (on by default).
+
+    The data is split into two halves along its last axis; the free parameters
+    are fitted independently on each half, and the fit is accepted only when
+    the two half-fits agree (cosine similarity of the coefficient vectors is
+    at least ``agreement_min``) and each half's parameters improve the data
+    score of the other, held-out half over the nominal parameters. A rejected
+    fit returns the nominal parameters with the cross-validation diagnostics
+    in ``extras`` -- a fit that neighboring data cannot reproduce is treated
+    as model mismatch, not as a measurement (DynaCell bead-fit lesson,
+    2026-12-08). Halves narrower than ``min_half_pixels`` skip the gate.
+    """
+
+    enabled: bool = True
+    agreement_min: float = Field(default=0.3, ge=0.0, le=1.0)
+    min_half_pixels: PositiveInt = 64
+
+
 class Calibration(V4BaseModel):
     """How H is estimated; read only when something has a tolerance."""
 
     score: Literal["evidence", "gcv", "sharpness"] = "evidence"
     search: list[SearchStage] = Field(default_factory=lambda: [SearchGradient(gradient=GradientStage())])
     final_estimate: Literal["best_H", "average_near_best_H"] = "best_H"
+    cross_validation: CrossValidation = Field(default_factory=CrossValidation)
     advanced: Optional[CalibrationAdvanced] = None
 
     @field_validator("search", mode="after")
