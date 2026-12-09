@@ -561,6 +561,13 @@ def run_evidence_calibration(
     ``solver.calibration.cross_validation``; halves narrower than
     ``min_half_pixels`` fall back to the single full-data fit. See
     :func:`_calibrate_once` for the parameters and the underlying search.
+
+    Scope: the two halves come from one image, so this gate catches
+    noise-level overfitting but NOT systematics shared across the image
+    (an object spectrum that departs from the Tikhonov prior is absorbed
+    identically on both halves and passes). Callers fitting many fields of
+    view should additionally gate on cross-FOV agreement before applying
+    fits (DynaCell cell-data lesson, 2026-12-08).
     """
     calibration = cfg.solver.calibration
     cv = calibration.cross_validation if calibration is not None else None
