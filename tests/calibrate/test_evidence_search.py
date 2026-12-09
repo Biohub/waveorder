@@ -221,3 +221,50 @@ def test_grid_range_centers_on_prior_center(synthetic_data):
     assert abs(result.parameters[0, 0]) <= 0.4 + 1e-9
     # With the prior the grid includes points around 0.5.
     assert moved.parameters[0, 0] >= 0.1 - 1e-9
+
+
+# --- cross-validation gate (on by default) ----------------------------------
+
+WIDE_SHAPE = (16, 32, 192)  # halves of 96 x-pixels clear the 64-pixel floor
+
+
+def _wide_field(truth: dict, seed: int) -> np.ndarray:
+    otf = fluorescence_otf(WIDE_SHAPE, zernike_coefficients=truth, **OPTICS)
+    generator = torch.Generator().manual_seed(seed)
+    f = torch.randn(WIDE_SHAPE, generator=generator) * (SIGMA / LAM**0.5)
+    g = torch.real(torch.fft.ifftn(torch.fft.fftn(f) * otf))
+    return (g + torch.randn(WIDE_SHAPE, generator=generator) * SIGMA).numpy()
+
+
+def test_cross_validation_accepts_a_consistent_aberration():
+    result = run_evidence_calibration(_config(), _wide_field(TRUTH, seed=1))
+    cv = result.extras["cross_validation"]
+    assert cv["evaluated"] and cv["accepted"]
+    assert cv["agreement"] is None or cv["agreement"] >= 0.3
+    assert _twin_error(result.parameters[0], result.parameter_names) < 0.05
+
+
+def test_cross_validation_rejects_halves_that_disagree():
+    left = _wide_field({"astigmatism_0": 0.12}, seed=2)
+    right = _wide_field({"coma_x": 0.12}, seed=3)
+    stitched = np.concatenate([left[..., :96], right[..., 96:]], axis=-1)
+    result = run_evidence_calibration(_config(), stitched)
+    cv = result.extras["cross_validation"]
+    assert cv["evaluated"] and not cv["accepted"]
+    # the rejected fit returns the nominal (zero) parameters
+    assert np.allclose(result.parameters[0], 0.0)
+    assert result.score_trace == []
+
+
+def test_cross_validation_skips_narrow_data(synthetic_data):
+    result = run_evidence_calibration(_config(), synthetic_data)
+    cv = result.extras["cross_validation"]
+    assert not cv["evaluated"] and "narrower" in cv["reason"]
+
+
+def test_cross_validation_can_be_disabled():
+    cfg = _config()
+    cfg.solver.calibration.cross_validation.enabled = False
+    result = run_evidence_calibration(cfg, _wide_field(TRUTH, seed=4))
+    cv = result.extras["cross_validation"]
+    assert not cv["enabled"] and not cv["evaluated"]
