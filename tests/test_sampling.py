@@ -10,6 +10,14 @@ def test_nd_fourier_central_cuboid():
     assert result.shape == target_shape
 
 
+def test_nd_fourier_central_cuboid_keeps_frequencies_in_place():
+    """The cuboid holds frequencies 0, 1, ..., -1 in unshifted order for every parity of source and target."""
+    for source_len, target_len in ((8, 4), (9, 5), (9, 4), (8, 5), (34, 17), (14, 7)):
+        frequency_index = torch.fft.fftfreq(source_len) * source_len
+        result = nd_fourier_central_cuboid(frequency_index, (target_len,))
+        assert torch.equal(result, torch.fft.fftfreq(target_len) * target_len), (source_len, target_len)
+
+
 def test_raised_cosine_window():
     window = raised_cosine_window(8, 0.5)
     assert window.shape == (8,)

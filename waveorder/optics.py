@@ -921,9 +921,15 @@ def compute_weak_object_transfer_function_3D(
     # When batched, all intermediates and outputs have shape (B, Z, Y, X).
     # Uses negative indexing so the same code handles both cases.
 
-    window = torch.fft.ifftshift(
-        torch.hann_window(propagation_kernel.shape[0], periodic=False, device=propagation_kernel.device)
-    )
+    # Hann window along z, centred on z = 0 in the unshifted order of the z
+    # positions (0, dz, ..., -dz) and symmetric about it for any number of planes.
+    # ``ifftshift(hann_window(N, periodic=False))`` peaks half a plane off z = 0
+    # for even N and spans N - 1 planes rather than N; on a short stack that
+    # breaks the kz parity of the transfer functions and stops them converging
+    # when z is oversampled.
+    n_z = propagation_kernel.shape[0]
+    z_index = torch.fft.fftfreq(n_z, device=propagation_kernel.device) * n_z
+    window = 0.5 * (1 + torch.cos(2 * np.pi * z_index / n_z))
 
     # ill * det: (..., Y, X) where ... is empty or (B,)
     ill_det = illumination_pupil * detection_pupil

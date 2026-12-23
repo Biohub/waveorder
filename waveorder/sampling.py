@@ -132,8 +132,12 @@ def nd_fourier_central_cuboid(source, target_shape):
     """
     n_dim = len(target_shape)
     dims = tuple(range(source.ndim))[-n_dim:]
+    # After fftshift the zero frequency sits at index s // 2, and ifftshift returns
+    # index o // 2 of the cuboid to index 0. Starting at s // 2 - o // 2 keeps the
+    # zero frequency there for every parity of s and o; (s - o) // 2 is one sample
+    # short when s is even and o is odd.
     center_slices = tuple(
-        slice((s - o) // 2, (s - o) // 2 + o) for s, o in zip(source.shape[-n_dim:], target_shape, strict=True)
+        slice(s // 2 - o // 2, s // 2 - o // 2 + o) for s, o in zip(source.shape[-n_dim:], target_shape, strict=True)
     )
     center_slices = (slice(None),) * (source.ndim - n_dim) + center_slices
     return torch.fft.ifftshift(torch.fft.fftshift(source, dim=dims)[center_slices], dim=dims)
