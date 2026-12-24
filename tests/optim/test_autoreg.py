@@ -228,16 +228,18 @@ def test_preprocess_measurement_normalizes_phase_only():
 # --- rules, against reference values from the scripts they port ---
 
 #: ``compMicro/utils.py::batched_otsu_cnr`` on the fixture built below.
+# sampleCode compMicro/utils.py::compute_all_scores_batched on _otsu_fixture(),
+# the original implementation this rule was ported from.
 OTSU_REFERENCE = [
-    3.579247,
-    3.343898,
-    3.276220,
-    3.673673,
-    3.484225,
-    4.079302,
-    4.594685,
-    6.974761,
-    7.500283,
+    3.718685,
+    3.312868,
+    3.449581,
+    3.746616,
+    3.736169,
+    4.085646,
+    4.439843,
+    6.299185,
+    7.996726,
 ]
 
 
@@ -259,10 +261,34 @@ def test_otsu_cnr_scores_use_one_shared_slice():
     recons = _otsu_fixture()
     # Zeroing a slice that is not the most structured must not change the scores.
     perturbed = recons.clone()
-    flat_z = int(torch.argmin(autoreg._local_variance(recons).var(dim=(2, 3)).mean(dim=0)))
+    flat_z = int(torch.argmin(autoreg._slice_spread(autoreg._local_variance(recons)).mean(dim=0)))
     perturbed[0, flat_z] = 0.0
 
     assert autoreg.otsu_cnr_scores(recons)[1:].allclose(autoreg.otsu_cnr_scores(perturbed)[1:])
+
+
+def test_slice_choice_ignores_amplitude():
+    """A bright, smooth slice must not outrank a dim, sharply structured one."""
+    yy, xx = torch.meshgrid(torch.arange(48.0), torch.arange(48.0), indexing="ij")
+    recons = torch.zeros(2, 3, 48, 48)
+    # z=0: a bright defocused blob, large local variance everywhere on its flank.
+    recons[:, 0] = 1000.0 * torch.exp(-((yy - 24) ** 2 + (xx - 24) ** 2) / 200.0)
+    # z=2: faint, sharp texture across the slice, unit amplitude.
+    recons[:, 2] = ((yy // 8 + xx // 8) % 2).float()
+
+    local_var = autoreg._local_variance(recons)
+    assert int(torch.argmax(local_var.var(dim=(2, 3)).mean(dim=0))) == 0  # raw spread: amplitude wins
+    assert autoreg._most_structured_slice(autoreg._slice_spread(local_var)) == 2
+
+
+def test_find_otsu_plateau():
+    # Saturating: the first strength within 5% of the best, not the last of a flat run.
+    assert autoreg.find_otsu_plateau(np.array([1.0, 2.0, 3.0, 3.9, 4.0, 4.0, 4.0])) == 3
+    # Peaked: the peak itself.
+    assert autoreg.find_otsu_plateau(np.array([1.0, 3.0, 5.0, 3.0, 1.0])) == 2
+    # Falling: the lowest strength.
+    assert autoreg.find_otsu_plateau(np.array([5.0, 4.0, 3.0])) == 0
+    assert autoreg.find_otsu_plateau(np.array([])) == 0
 
 
 def _noisy_l_curve():
@@ -342,15 +368,37 @@ def test_select_crop_returns_full_frame_when_small():
     assert autoreg.select_crop(torch.zeros(3, 64, 64), crop_size=256) == (0, 0, 64)
 
 
-def test_select_crop_reaches_the_far_edge():
-    """The candidate stride must not leave a strip of the frame unreachable."""
-    data = torch.zeros(2, 300, 300)
-    data[:, 270:300, 270:300] = 100.0
+def test_select_crop_reaches_the_far_edge_of_the_band():
+    """The candidate stride must not leave a strip of the central band unreachable."""
+    data = torch.zeros(2, 400, 400)
+    margin = int(400 * (1 - autoreg.CROP_CENTER_FRACTION) / 2)
+    data[:, 400 - margin - 30 : 400 - margin, 400 - margin - 30 : 400 - margin] = 100.0
 
     y0, x0, size = autoreg.select_crop(data, crop_size=128)
 
-    assert y0 + size == 300
-    assert x0 + size == 300
+    assert y0 + size == 400 - margin
+    assert x0 + size == 400 - margin
+
+
+def test_select_crop_stays_inside_the_central_band():
+    """Structure at the frame edge, where vignetting lives, is not a candidate."""
+    data = torch.zeros(2, 512, 512)
+    data[:, :40, :] = 1000.0  # bright strip along the top edge
+    data[:, 240:272, 240:272] = 10.0  # faint structure in the middle
+
+    y0, x0, size = autoreg.select_crop(data, crop_size=128)
+
+    margin = int(512 * (1 - autoreg.CROP_CENTER_FRACTION) / 2)
+    assert y0 >= margin and y0 + size <= 512 - margin
+    assert x0 >= margin and x0 + size <= 512 - margin
+    assert y0 <= 240 < y0 + size and x0 <= 240 < x0 + size
+
+
+def test_select_crop_uses_the_full_frame_when_the_band_is_too_small():
+    data = torch.zeros(2, 300, 300)
+    data[:, :30, :30] = 100.0
+
+    assert autoreg.select_crop(data, crop_size=256) == (0, 0, 256)
 
 
 @pytest.mark.parametrize("shape, crop_size", [((4, 512, 512), 128), ((6, 301, 457), 128), ((4, 400, 400), 256)])
@@ -365,8 +413,11 @@ def test_select_crop_matches_an_exhaustive_search(shape, crop_size):
     step = max(size // 2, 1)
 
     def starts(extent):
-        last = extent - size
-        return sorted({*range(0, last + 1, step), last})
+        margin = int(extent * (1 - autoreg.CROP_CENTER_FRACTION) / 2)
+        if extent - 2 * margin < size:
+            margin = 0
+        last = extent - margin - size
+        return sorted({*range(margin, last + 1, step), last})
 
     expected = max(
         ((y0, x0) for y0 in starts(shape[1]) for x0 in starts(shape[2])),
@@ -381,7 +432,12 @@ def test_select_crop_matches_an_exhaustive_search(shape, crop_size):
 
 def test_settings_defaults_and_validation():
     settings = AutoRegularizationSettings()
-    assert settings.rule == "otsu_cnr"
+    assert settings.rule == "auto"
+    assert autoreg.resolve_rule(settings, "phase") == "l_curve"
+    assert autoreg.resolve_rule(settings, "fluorescence") == "otsu_cnr"
+    assert autoreg.resolve_rule(AutoRegularizationSettings(rule="otsu_cnr"), "phase") == "otsu_cnr"
+    with pytest.raises(ValueError, match="contrast must be"):
+        autoreg.resolve_rule(settings, "birefringence")
     assert settings.search_scale == "relative"
     assert settings.report_path is None
     assert settings.plot_path is None
@@ -407,6 +463,13 @@ def _select(rule="otsu_cnr", zyx_shape=(12, 64, 64), z_padding=0, keep_scored_sl
         data, real_tf, settings, contrast="phase", z_padding=z_padding, keep_scored_slices=keep_scored_slices
     )
     return data, real_tf, result
+
+
+def test_auto_rule_resolves_by_contrast():
+    """The report carries the rule that actually ran, not 'auto'."""
+    _, _, result = _select("auto")
+
+    assert result.rule == "l_curve"  # _select sweeps a phase volume
 
 
 @pytest.mark.parametrize("rule", ["otsu_cnr", "l_curve"])
@@ -483,11 +546,11 @@ def test_relative_scale_anchors_to_the_transfer_function_peak():
 
 
 def _edge_result():
-    """A sweep whose pick can only land on the top end.
+    """A sweep whose pick can only land on the low end.
 
     The measurement is structureless noise and the whole range is heavily
-    over-regularized, so Otsu CNR climbs monotonically with smoothing and the
-    argmax has nowhere to sit but the top of the sweep.
+    over-regularized, so Otsu CNR is already saturated at the first strength and
+    the plateau rule takes that one.
     """
     zyx_shape = (12, 64, 64)
     data = _measurement(zyx_shape)
@@ -504,8 +567,8 @@ def test_pick_on_the_sweep_edge_warns():
     """A pick at either end means the optimum may be outside the search bounds."""
     result = _edge_result()
 
-    assert result.index == len(result.regularization_strengths) - 1
-    assert any("end of the sweep" in message for message in result.warnings)
+    assert result.index == 0
+    assert any("lower end of the sweep" in message for message in result.warnings)
 
     with pytest.warns(autoreg.AutoRegularizationWarning, match="end of the sweep"):
         autoreg.warn_all(result)

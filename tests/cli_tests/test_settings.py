@@ -155,7 +155,7 @@ def test_generated_config_shows_a_null_block_commented_out(tmp_path):
     )
     text = path.read_text()
     assert "auto_regularization: null" in text
-    assert "#   rule: otsu_cnr" in text
+    assert "#   rule: auto" in text
     assert "#   search_min: -6.0" in text
 
     path.write_text(_uncomment_block(text, "auto_regularization"))

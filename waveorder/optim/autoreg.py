@@ -5,11 +5,19 @@ and the usual way to find one is to reconstruct at many values and look. This
 module automates the looking: it sweeps lambda, scores each reconstruction, and
 returns a pick plus everything needed to second-guess it.
 
-Two rules are available, both ported from the CZ Biohub weight-search scripts:
+Two rules are available, both ported from the CZ Biohub weight-search scripts.
+By default (``rule: auto``) phase volumes use ``l_curve`` and fluorescence volumes
+``otsu_cnr``. The Otsu score rewards large smooth regions standing against flat
+background, which is the signal in fluorescence. On phase volumes it was
+unstable: its pick moved by about two decades between timepoints of one field
+of view, and the slice it scored was usually out of focus.
 
 ``otsu_cnr``
-    Contrast-to-noise ratio of an Otsu split of the local-variance map. Highest
-    score wins. This is a per-reconstruction image-quality metric, in the same
+    Contrast-to-noise ratio of an Otsu split of the local-variance map, read on
+    the most structured z slice. The smallest strength within 5% of the best
+    score wins: the score saturates once lambda dominates the filter, and the
+    first strength on that plateau is the least smoothing that achieves the
+    contrast. This is a per-reconstruction image-quality metric, in the same
     family as those in :mod:`waveorder.optim.losses`.
 
 ``l_curve``
@@ -31,6 +39,12 @@ this was developed against:
   one bent between two steep arms with no flat arm at all, so the corner it
   reports is not the corner of an L. The fallbacks land in the interior of the
   sweep, so such a pick looks plausible without being well founded.
+- On phase volumes the L-curve usually has two bends: a knee at weak strengths,
+  and a second bend where the reconstruction collapses towards zero once lambda
+  passes ``|H|^2max``. The pick is the midpoint between them. The second bend
+  exists only because the default sweep (``search_max: 2.0``, 100 x ``|H|^2max``)
+  runs well past that point; capping ``search_max`` there leaves only the knee,
+  a much weaker strength that did clearly worse in downstream comparisons.
 - The ``otsu_cnr`` pick shifts with the scoring crop and, less strongly, with
   the sweep endpoints.
 
@@ -62,6 +76,10 @@ from waveorder.reconstruct import tikhonov_regularized_inverse_filter
 # and their empty regions dilute the metrics; the whole Z range is always kept
 # because the 3D transfer function needs it.
 CROP_SIZE = 256
+# Candidates for that crop stay inside this central fraction of each axis, as the
+# original weight search did: the frame edge carries illumination fall-off and
+# vignetting whose gradients inflate variance without being sample.
+CROP_CENTER_FRACTION = 0.75
 
 # Box-filter window for the local-variance map that otsu_cnr thresholds.
 OTSU_WINDOW_SIZE = 3
@@ -76,6 +94,11 @@ _QUANTILE_MAX_ELEMENTS = 2**24
 _OTSU_SLICE_CHUNK = 64
 _L_CURVE_PROMINENCE_FRACTION = 0.10
 _L_CURVE_PLATEAU_FRACTION = 0.90
+
+# otsu_cnr takes the smallest strength whose score reaches this fraction of the
+# best: the score saturates once lambda dominates the filter, and the argmax of
+# that flat run is decided by round-off.
+OTSU_PLATEAU_FRACTION = 0.95
 
 
 class AutoRegularizationWarning(UserWarning):
@@ -102,9 +125,11 @@ class AutoRegularizationSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    rule: Literal["otsu_cnr", "l_curve"] = Field(
-        default="otsu_cnr",
-        description="'otsu_cnr' maximizes local-variance contrast; 'l_curve' finds the trade-off corner",
+    rule: Literal["auto", "otsu_cnr", "l_curve"] = Field(
+        default="auto",
+        description="'auto' picks by contrast: 'l_curve' for phase, 'otsu_cnr' for fluorescence. "
+        "'otsu_cnr' takes the smallest strength within 5% of the best local-variance contrast; "
+        "'l_curve' finds the trade-off corner",
     )
     search_min: float = Field(
         default=-6.0,
@@ -320,6 +345,31 @@ def _otsu_cnr(flat: Tensor) -> Tensor:
     return torch.abs(mu_signal - mu_bg) / sigma_bg
 
 
+def _slice_spread(local_var: Tensor) -> Tensor:
+    """How bimodal each slice's local-variance map is, on a scale-free footing.
+
+    Each slice's map is scaled to ``[0, 1]`` before its variance is taken, as in
+    the original weight search. In raw units that variance grows with the fourth
+    power of intensity, so it ranks slices by brightness and defocus energy and
+    lands on the brightest or least focused slice; after scaling it measures
+    whether structured regions stand against flat background, which is what an
+    in-focus slice looks like.
+
+    Parameters
+    ----------
+    local_var : Tensor
+        ``(..., Z, Y, X)`` local-variance maps.
+
+    Returns
+    -------
+    Tensor
+        ``(..., Z)`` spread per slice.
+    """
+    vmin = local_var.amin(dim=(-2, -1), keepdim=True)
+    vmax = local_var.amax(dim=(-2, -1), keepdim=True)
+    return ((local_var - vmin) / (vmax - vmin).clamp(min=1e-12)).var(dim=(-2, -1))
+
+
 def _slice_statistics(volume: Tensor, window_size: int = OTSU_WINDOW_SIZE) -> tuple[Tensor, Tensor]:
     """Per-slice Otsu CNR and per-slice spread of the local-variance map, for one volume.
 
@@ -338,10 +388,10 @@ def _slice_statistics(volume: Tensor, window_size: int = OTSU_WINDOW_SIZE) -> tu
     -------
     tuple[Tensor, Tensor]
         ``(cnr, spread)``, each ``(Z,)``: the Otsu CNR of every slice, and the
-        variance of every slice's local-variance map, which ranks the slices.
+        :func:`_slice_spread` of every slice, which ranks the slices.
     """
     local_var = _local_variance(volume.unsqueeze(0), window_size)[0]
-    spread = local_var.var(dim=(-2, -1))
+    spread = _slice_spread(local_var)
     cnr = torch.cat([_otsu_cnr(chunk.reshape(chunk.shape[0], -1)) for chunk in local_var.split(_OTSU_SLICE_CHUNK)])
     return cnr, spread
 
@@ -400,6 +450,35 @@ def otsu_cnr_scores(recons: Tensor, window_size: int = OTSU_WINDOW_SIZE) -> Tens
         torch.stack([spread for _, spread in statistics]),
     )
     return scores
+
+
+def find_otsu_plateau(scores: np.ndarray, fraction: float = OTSU_PLATEAU_FRACTION) -> int:
+    """The smallest strength whose Otsu CNR is within ``fraction`` of the best.
+
+    CNR rises with smoothing and then saturates: once lambda is well above
+    ``|H|^2max`` the filter is ``H*/lambda``, the reconstruction's shape stops
+    changing and the score is flat by construction. The argmax of that flat run
+    is decided by round-off and drifts to the top of the sweep, so the pick is
+    instead the first strength to reach the plateau — the least smoothing that
+    achieves the contrast. On a curve with a real peak this is the peak itself or
+    its lower shoulder.
+
+    Parameters
+    ----------
+    scores : np.ndarray
+        ``(N,)`` Otsu CNR per strength, ordered by increasing strength.
+    fraction : float
+        Fraction of the best score that counts as on the plateau.
+
+    Returns
+    -------
+    int
+        Index of the pick.
+    """
+    scores = np.asarray(scores, dtype=float)
+    if scores.size == 0:
+        return 0
+    return int(np.argmax(scores >= fraction * scores.max()))
 
 
 # --- l_curve ---
@@ -532,12 +611,16 @@ def find_l_curve_corner(residual_norms: np.ndarray, solution_norms: np.ndarray) 
 # --- crop selection ---
 
 
-def select_crop(zyx_data: Tensor, crop_size: int = CROP_SIZE) -> tuple[int, int, int]:
+def select_crop(
+    zyx_data: Tensor, crop_size: int = CROP_SIZE, center_fraction: float = CROP_CENTER_FRACTION
+) -> tuple[int, int, int]:
     """Locate the most structured square yx crop, on a grid of candidates.
 
     Variance stands in for structure: empty regions score near zero, so this
-    lands on sample rather than background. Returns the full frame when it is
-    already at or below ``crop_size``.
+    lands on sample rather than background. Candidates stay inside the central
+    ``center_fraction`` of the frame, where illumination fall-off and vignetting
+    cannot pass for structure, unless that band is too small to hold the crop.
+    Returns the full frame when it is already at or below ``crop_size``.
 
     Parameters
     ----------
@@ -545,6 +628,8 @@ def select_crop(zyx_data: Tensor, crop_size: int = CROP_SIZE) -> tuple[int, int,
         ``(Z, Y, X)`` volume.
     crop_size : int
         Side of the square crop.
+    center_fraction : float
+        Fraction of each axis, centred, that candidates may occupy.
 
     Returns
     -------
@@ -556,26 +641,34 @@ def select_crop(zyx_data: Tensor, crop_size: int = CROP_SIZE) -> tuple[int, int,
     if size >= Y and size >= X:
         return 0, 0, size
 
-    # Half-overlapping candidates, plus the last valid start in each axis so the
-    # far edge of the frame is reachable when the stride does not divide it.
+    # Half-overlapping candidates inside the central band, plus the last valid
+    # start in each axis so the far edge of the band is reachable when the stride
+    # does not divide it.
     step = max(size // 2, 1)
 
     def _starts(extent):
-        last = extent - size
-        return sorted({*range(0, last + 1, step), last})
+        margin = int(extent * (1 - center_fraction) / 2)
+        if extent - 2 * margin < size:
+            margin = 0
+        last = extent - margin - size
+        return sorted({*range(margin, last + 1, step), last})
 
     y_starts = torch.tensor(_starts(Y))
     x_starts = torch.tensor(_starts(X))
 
-    # Every candidate's variance from one pair of integral images, rather than
-    # re-reducing overlapping windows: a full frame has thousands of candidates.
-    # float64 because the running sums of a 16-bit camera's counts over millions
-    # of pixels leave float32 far behind.
-    plane = zyx_data.double()
-    sums = torch.cumsum(torch.cumsum(plane.sum(dim=0), dim=0), dim=1)
-    squares = torch.cumsum(torch.cumsum((plane**2).sum(dim=0), dim=0), dim=1)
-    sums = F.pad(sums, (1, 0, 1, 0))
-    squares = F.pad(squares, (1, 0, 1, 0))
+    # Every candidate's variance from one pair of integral images over the
+    # z-summed frame, rather than re-reducing overlapping windows. The sums are
+    # accumulated one slice at a time in float64: the running totals of a 16-bit
+    # camera's counts over millions of pixels leave float32 far behind, and
+    # converting the whole volume at once costs several times its size in memory.
+    sums = torch.zeros((Y, X), dtype=torch.float64, device=zyx_data.device)
+    squares = torch.zeros_like(sums)
+    for plane in zyx_data:
+        plane = plane.double()
+        sums += plane
+        squares.addcmul_(plane, plane)
+    sums = F.pad(torch.cumsum(torch.cumsum(sums, dim=0), dim=1), (1, 0, 1, 0))
+    squares = F.pad(torch.cumsum(torch.cumsum(squares, dim=0), dim=1), (1, 0, 1, 0))
 
     def _window_totals(integral):
         top, bottom = y_starts.unsqueeze(1), (y_starts + size).unsqueeze(1)
@@ -622,6 +715,28 @@ def preprocess_measurement(zyx_data: Tensor, contrast: str, z_padding: int) -> T
     if contrast == "fluorescence":
         return padded
     raise ValueError(f"contrast must be 'phase' or 'fluorescence', got {contrast!r}")
+
+
+def resolve_rule(settings: AutoRegularizationSettings, contrast: str) -> str:
+    """The rule a sweep uses: ``settings.rule``, or for ``'auto'`` the contrast's default.
+
+    Parameters
+    ----------
+    settings : AutoRegularizationSettings
+        Sweep settings.
+    contrast : str
+        ``'phase'`` or ``'fluorescence'``.
+
+    Returns
+    -------
+    str
+        ``'otsu_cnr'`` or ``'l_curve'``.
+    """
+    if contrast not in ("phase", "fluorescence"):
+        raise ValueError(f"contrast must be 'phase' or 'fluorescence', got {contrast!r}")
+    if settings.rule != "auto":
+        return settings.rule
+    return "l_curve" if contrast == "phase" else "otsu_cnr"
 
 
 def select_regularization(
@@ -691,8 +806,7 @@ def select_regularization(
     anchor = h2max if settings.search_scale == "relative" else 1.0
     strengths = (10.0**powers) * anchor
 
-    if settings.rule not in ("otsu_cnr", "l_curve"):
-        raise ValueError(f"unknown rule {settings.rule!r}")
+    rule = resolve_rule(settings, contrast)
 
     # One reconstruction at a time. Each rule keeps a few numbers per strength (two
     # norms, or per-slice Otsu statistics), so the volume is dropped as soon as they
@@ -719,7 +833,7 @@ def select_regularization(
     for strength in strengths:
         recon = _reconstruct(float(strength))
         unpadded = recon[z_padding : recon.shape[0] - z_padding] if z_padding else recon
-        if settings.rule == "otsu_cnr":
+        if rule == "otsu_cnr":
             cnr, spread = _slice_statistics(unpadded, OTSU_WINDOW_SIZE)
             slice_cnr.append(cnr)
             slice_spread.append(spread)
@@ -730,17 +844,17 @@ def select_regularization(
             if keep_scored_slices:
                 # l_curve scores whole volumes; the montage still wants one slice,
                 # chosen the way otsu_cnr chooses its own.
-                slice_spread.append(_local_variance(unpadded.unsqueeze(0), OTSU_WINDOW_SIZE)[0].var(dim=(-2, -1)))
+                slice_spread.append(_slice_spread(_local_variance(unpadded.unsqueeze(0), OTSU_WINDOW_SIZE)[0]))
         del recon, unpadded
 
     scores = np.array([])
     scored_z_index = None
     residual_norms = np.array(residuals)
     solution_norms = np.array(solutions)
-    if settings.rule == "otsu_cnr":
+    if rule == "otsu_cnr":
         shared, scored_z_index = _shared_slice_scores(torch.stack(slice_cnr), torch.stack(slice_spread))
         scores = shared.cpu().numpy()
-        index = int(np.argmax(scores))
+        index = find_otsu_plateau(scores)
     else:
         index = find_l_curve_corner(residual_norms, solution_norms)
         if keep_scored_slices:
@@ -757,7 +871,7 @@ def select_regularization(
     if index in (0, len(powers) - 1):
         edge = "lower" if index == 0 else "upper"
         messages.append(
-            f"the {settings.rule} pick landed on the {edge} end of the sweep "
+            f"the {rule} pick landed on the {edge} end of the sweep "
             f"(10^{powers[index]:g}), so the true optimum may lie outside the search bounds"
         )
 
@@ -765,7 +879,7 @@ def select_regularization(
     return AutoRegResult(
         regularization_strength=strength,
         index=index,
-        rule=settings.rule,
+        rule=rule,
         regularization_strengths=strengths,
         transfer_function_peak_squared=h2max,
         lambda_over_h2max=strength / h2max,

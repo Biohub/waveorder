@@ -45,7 +45,11 @@ def _reconstruct_cli(
 
     If `apply_inverse` has an `auto_regularization` block, `regularization_strength`
     is chosen from the data after the transfer function is computed, and the
-    resolved settings are written alongside the config.
+    resolved settings are written alongside the config. It is chosen once per
+    call, on the first position and the first requested time index, and used for
+    every position. Separate calls can pick different strengths, and those
+    differences can look like differences in the sample: to compare positions or
+    conditions, reconstruct the whole dataset at one strength.
 
     See /examples for example configuration files.
 
@@ -257,7 +261,8 @@ def _run_auto_regularization(settings, input_position_dirpath, config_filepath):
     auto_settings = block.apply_inverse.auto_regularization
     device = resolve_device(settings.device)
 
-    echo_headline(f"\nChoosing {contrast} regularization_strength with the '{auto_settings.rule}' rule...")
+    rule = autoreg.resolve_rule(auto_settings, contrast)
+    echo_headline(f"\nChoosing {contrast} regularization_strength with the '{rule}' rule...")
 
     input_dataset = open_ome_zarr(input_position_dirpath, layout="fov", mode="r")
     try:
